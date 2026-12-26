@@ -48,7 +48,8 @@ namespace InputLock
         // Segoe Fluent Icons / Segoe MDL2 Assets code points
         public const string GLock = "\uE72E", GUnlock = "\uE785", GKeyboard = "\uE765", GMouse = "\uE962",
             GSettings = "\uE713", GPin = "\uE718", GHide = "\uE921", GWarning = "\uE7BA", GCheck = "\uE73E",
-            GKey = "\uE8D7", GView = "\uE890", GShield = "\uEA18", GBoth = "\uE72E";
+            GKey = "\uE8D7", GView = "\uE890", GShield = "\uEA18", GBoth = "\uE72E",
+            GTimer = "\uE916", GPower = "\uE7E8", GChevron = "\uE70D";
 
         static readonly string iconFamily = PickIconFont();
         static readonly Dictionary<float, Font> iconFonts = new Dictionary<float, Font>();
@@ -157,30 +158,19 @@ namespace InputLock
 
     interface IAutoHeight { int HeightFor(int width); }
 
-    /// <summary>Base for every InputLock window: Fluent colours, title bar tinted to match (Windows 11).</summary>
+    /// <summary>Base for the InputLock window: Fluent colours, title bar tinted to match (Windows 11).</summary>
     class FluentForm : Form
     {
-        protected readonly Stack Root;
-
         [DllImport("dwmapi.dll")]
         static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 
-        public FluentForm(int width, Padding padding)
+        public FluentForm()
         {
             AutoScaleMode = AutoScaleMode.None;
             Font = Theme.Body;
             BackColor = Theme.Window;
             ForeColor = Theme.Text;
             StartPosition = FormStartPosition.CenterScreen;
-            Root = new Stack { Width = width, Padding = padding, BackColor = Theme.Window, Location = Point.Empty };
-            Controls.Add(Root);
-            Root.SizeChanged += delegate { ClientSize = Root.Size; };
-        }
-
-        protected void FinishLayout()
-        {
-            Root.PerformLayout();
-            ClientSize = Root.Size;
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -250,17 +240,17 @@ namespace InputLock
         }
     }
 
-    enum RowAlign { Left, Right, FillFirst, SpreadLast }
+    enum RowAlign { Right, FillFirst }
 
     /// <summary>Lays children out left to right.</summary>
     class Row : Panel, IAutoHeight
     {
-        public RowAlign Align;
-        public int Gap = Theme.S(8);
+        static readonly int Gap = Theme.S(8);
+        readonly RowAlign align;
 
         public Row(RowAlign align)
         {
-            Align = align;
+            this.align = align;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
         }
 
@@ -276,34 +266,19 @@ namespace InputLock
             var list = new List<Control>();
             foreach (Control c in Controls) if (c.Visible) list.Add(c);
             if (list.Count == 0) return;
-            int total = 0;
+            int total = Gap * (list.Count - 1);
             foreach (var c in list) total += c.Width;
-            total += Gap * (list.Count - 1);
-            int h = ClientSize.Height;
-            int x;
-            switch (Align)
+            if (align == RowAlign.FillFirst)
             {
-                case RowAlign.FillFirst:
-                    int rest = 0;
-                    for (int i = 1; i < list.Count; i++) rest += list[i].Width + Gap;
-                    list[0].SetBounds(0, (h - list[0].Height) / 2, Math.Max(10, ClientSize.Width - rest), list[0].Height);
-                    x = list[0].Width + Gap;
-                    for (int i = 1; i < list.Count; i++) { list[i].Location = new Point(x, (h - list[i].Height) / 2); x += list[i].Width + Gap; }
-                    break;
-                case RowAlign.Right:
-                    x = ClientSize.Width - total;
-                    foreach (var c in list) { c.Location = new Point(x, (h - c.Height) / 2); x += c.Width + Gap; }
-                    break;
-                case RowAlign.SpreadLast:
-                    x = 0;
-                    for (int i = 0; i < list.Count - 1; i++) { list[i].Location = new Point(x, (h - list[i].Height) / 2); x += list[i].Width + Gap; }
-                    var last = list[list.Count - 1];
-                    last.Location = new Point(ClientSize.Width - last.Width, (h - last.Height) / 2);
-                    break;
-                default:
-                    x = 0;
-                    foreach (var c in list) { c.Location = new Point(x, (h - c.Height) / 2); x += c.Width + Gap; }
-                    break;
+                int others = total - list[0].Width;
+                list[0].Width = Math.Max(10, ClientSize.Width - others);
+                total = list[0].Width + others;
+            }
+            int x = ClientSize.Width - total;
+            foreach (var c in list)
+            {
+                c.Location = new Point(x, (ClientSize.Height - c.Height) / 2);
+                x += c.Width + Gap;
             }
         }
 
@@ -373,7 +348,7 @@ namespace InputLock
 
     enum ButtonKind { Primary, Success, Secondary, Ghost }
 
-    /// <summary>Rounded Fluent button. Still a real Button (keyboard, AcceptButton, DialogResult all work).</summary>
+    /// <summary>Rounded Fluent button. Still a real Button, so the keyboard and AcceptButton work.</summary>
     class FluentButton : Button
     {
         public ButtonKind Kind;
@@ -487,21 +462,28 @@ namespace InputLock
         }
     }
 
-    /// <summary>Field that records a key combination and shows it as keycaps.</summary>
+    /// <summary>
+    /// Field that records a key combination and shows it as keycaps. Recording starts with a click (or Space) and ends
+    /// once every key is released, so a new shortcut can't fire while it is still being held down.
+    /// </summary>
     class HotkeyChip : Control
     {
         Hotkey value;
-        uint partial;
-        bool capturing, hover;
+        uint partial, settleVk;
+        bool capturing, settling, starting, hover;
         public bool AllowClear = true;
+        /// <summary>Keep recording after each combination (used where a wrong one can simply be tried again).</summary>
+        public bool KeepCapturing;
         public string Placeholder = "None";
         public event EventHandler ValueChanged;
+        /// <summary>True when recording starts, false when it ends.</summary>
+        public event Action<bool> CaptureChanged;
 
         public HotkeyChip()
         {
             SetStyle(ControlStyles.Selectable | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             TabStop = true;
-            Size = new Size(Theme.S(176), Theme.S(32));
+            Size = new Size(Theme.S(168), Theme.S(32));
             Cursor = Cursors.Hand;
         }
 
@@ -511,32 +493,51 @@ namespace InputLock
             set { this.value = value; Invalidate(); }
         }
 
-        protected override void OnMouseDown(MouseEventArgs e) { Focus(); base.OnMouseDown(e); }
+        void SetCapturing(bool on)
+        {
+            partial = 0;
+            settling = starting = false;
+            Invalidate();
+            if (capturing == on) return;
+            capturing = on;
+            var h = CaptureChanged;
+            if (h != null) h(on);
+        }
+
+        /// <summary>Ignore further keys until this one and all modifiers are up.</summary>
+        void Settle(uint vk) { settling = true; settleVk = vk; }
+
+        protected override void OnMouseDown(MouseEventArgs e) { Focus(); SetCapturing(true); base.OnMouseDown(e); }
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
-        protected override void OnGotFocus(EventArgs e) { capturing = true; partial = 0; Invalidate(); base.OnGotFocus(e); }
-        protected override void OnLostFocus(EventArgs e) { capturing = false; partial = 0; Invalidate(); base.OnLostFocus(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { SetCapturing(false); base.OnLostFocus(e); }
 
         protected override bool IsInputKey(Keys keyData)
         {
+            if (!capturing) return base.IsInputKey(keyData);
             Keys k = keyData & Keys.KeyCode;
             bool plain = (keyData & Keys.Modifiers) == Keys.None;
-            if (plain && (k == Keys.Tab || k == Keys.Enter || k == Keys.Escape)) return false;
-            return true;
+            return !(plain && (k == Keys.Tab || k == Keys.Enter));
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            Keys k = keyData & Keys.KeyCode;
-            bool plain = (keyData & Keys.Modifiers) == Keys.None;
-            if (plain && (k == Keys.Tab || k == Keys.Enter || k == Keys.Escape)) return base.ProcessCmdKey(ref msg, keyData);
+            if (!capturing)
+            {
+                if (keyData != Keys.Space) return base.ProcessCmdKey(ref msg, keyData);
+                SetCapturing(true);
+                starting = true;
+                Settle((uint)Keys.Space);
+                return true;
+            }
+            if (keyData == Keys.Escape) { SetCapturing(false); return true; }
+            if (keyData == Keys.Tab || keyData == Keys.Enter) return base.ProcessCmdKey(ref msg, keyData);
             return false; // let combinations reach OnKeyDown instead of form shortcuts
         }
 
-        static bool WinDown()
-        {
-            return (Native.GetKeyState(0x5B) & 0x8000) != 0 || (Native.GetKeyState(0x5C) & 0x8000) != 0;
-        }
+        static bool IsDown(uint vk) { return (Native.GetKeyState((int)vk) & 0x8000) != 0; }
+        static bool WinDown() { return IsDown(0x5B) || IsDown(0x5C); }
 
         static bool IsModifierKey(Keys k)
         {
@@ -546,12 +547,14 @@ namespace InputLock
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
+            if (!capturing) { base.OnKeyDown(e); return; }
             e.Handled = true;
             e.SuppressKeyPress = true;
+            if (settling) return;
             Keys k = e.KeyCode;
             if ((k == Keys.Back || k == Keys.Delete) && e.Modifiers == Keys.None)
             {
-                if (AllowClear) { value = Hotkey.None; partial = 0; Invalidate(); Fire(); }
+                if (AllowClear) Record(Hotkey.None, (uint)k);
                 return;
             }
             uint mods = 0;
@@ -560,23 +563,47 @@ namespace InputLock
             if (e.Shift) mods |= Native.MOD_SHIFT;
             if (WinDown()) mods |= Native.MOD_WIN;
             if (IsModifierKey(k)) { partial = mods; Invalidate(); return; }
-            value = new Hotkey(mods, (uint)k);
+            Record(new Hotkey(mods, (uint)k), (uint)k);
+        }
+
+        void Record(Hotkey h, uint vk)
+        {
+            value = h;
             partial = 0;
+            Settle(vk);
             Invalidate();
-            Fire();
+            var changed = ValueChanged;
+            if (changed != null) changed(this, EventArgs.Empty);
         }
 
         protected override void OnKeyUp(KeyEventArgs e)
         {
+            if (!capturing) { base.OnKeyUp(e); return; }
             e.Handled = true;
-            if (!e.Control && !e.Alt && !e.Shift) { partial = 0; Invalidate(); }
+            if (e.Control || e.Alt || e.Shift || WinDown()) return;
+            partial = 0;
+            Invalidate();
+            if (!settling || IsDown(settleVk)) return;
+            if (starting || KeepCapturing) settling = starting = false;
+            else SetCapturing(false);
         }
 
-        void Fire()
+#if TESTBUILD
+        /// <summary>Records a combination as if it had been clicked, pressed and released.</summary>
+        public void TestPress(Hotkey h)
         {
-            var h = ValueChanged;
-            if (h != null) h(this, EventArgs.Empty);
+            Focus();
+            SetCapturing(true);
+            Keys k = (Keys)h.Vk;
+            if ((h.Mods & Native.MOD_CONTROL) != 0) k |= Keys.Control;
+            if ((h.Mods & Native.MOD_ALT) != 0) k |= Keys.Alt;
+            if ((h.Mods & Native.MOD_SHIFT) != 0) k |= Keys.Shift;
+            OnKeyDown(new KeyEventArgs(k));
+            OnKeyUp(new KeyEventArgs((Keys)h.Vk));
         }
+
+        public bool Capturing { get { return capturing; } }
+#endif
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -587,14 +614,14 @@ namespace InputLock
                 capturing ? Theme.Accent : Theme.FieldBorder, capturing ? 2f : 1f);
             int cy = Height / 2;
             int x = Theme.S(8);
-            if (capturing && partial != 0)
+            if (capturing && !settling && partial != 0)
             {
                 string mods = new Hotkey(partial, 1).ToString();
                 mods = mods.Substring(0, mods.LastIndexOf('+')).Trim();
                 int end = DrawPartial(g, mods, x, cy);
                 Theme.Draw(g, "\u2026", Theme.Body, new Rectangle(end + Theme.S(4), 0, Theme.S(20), Height), Theme.Sub, TextFormatFlags.VerticalCenter);
             }
-            else if (capturing)
+            else if (capturing && (!settling || starting))
             {
                 Theme.Draw(g, "Press the keys\u2026", Theme.Small, new Rectangle(x, 0, Width - x, Height), Theme.Accent, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
             }
@@ -603,6 +630,7 @@ namespace InputLock
                 Theme.Draw(g, Placeholder, Theme.Small, new Rectangle(x, 0, Width - x, Height), Theme.Sub, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
             }
             else Theme.DrawKeys(g, value, x, cy, false);
+            if (Focused && !capturing && ShowFocusCues) Theme.FillRound(g, r, Theme.S(5), Color.Transparent, Theme.Text, 2f);
         }
 
         static int DrawPartial(Graphics g, string mods, int x, int cy)
@@ -853,7 +881,7 @@ namespace InputLock
                         TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
                     Theme.DrawKeys(g, it.Keys, r.Right - Theme.S(14) - kw, r.Top + r.Height / 2, !it.Enabled);
 
-                    if (Focused && ShowFocusCues && i == focusIx)
+                    if (Focused && ShowFocusCues && i == focusIx && it.Enabled)
                         Theme.FillRound(g, Rectangle.Inflate(r, -Theme.S(3), -Theme.S(3)), Theme.S(5), Color.Transparent, Theme.Text, 2f);
                 }
                 g.Clip = oldClip;
@@ -896,6 +924,199 @@ namespace InputLock
             int th = TextRenderer.MeasureText(title, Theme.Heading, new Size(tw, int.MaxValue), Wrap).Height;
             TextRenderer.DrawText(g, title, Theme.Heading, new Rectangle(TextX, 0, tw, th), Theme.Text, Wrap);
             TextRenderer.DrawText(g, body, Theme.Body, new Rectangle(TextX, th + Theme.S(4), tw, Height - th), Theme.Sub, Wrap);
+        }
+    }
+
+    /// <summary>Holds one page. Scrolls only when the page doesn't fit, which takes a very small screen.</summary>
+    class ScrollHost : Panel
+    {
+        public ScrollHost() { AutoScroll = true; }
+
+        void Fit()
+        {
+            foreach (Control c in Controls) if (c.Width != ClientSize.Width) c.Width = ClientSize.Width;
+        }
+
+        protected override void OnClientSizeChanged(EventArgs e) { base.OnClientSizeChanged(e); Fit(); }
+        protected override void OnControlAdded(ControlEventArgs e) { base.OnControlAdded(e); Fit(); }
+    }
+
+    /// <summary>Sidebar with one entry per page (owner-drawn, Windows 11 style).</summary>
+    class NavBar : Control
+    {
+        public class Item { public string Glyph, Text; public bool Enabled = true; }
+
+        public readonly List<Item> Items = new List<Item>();
+        public event Action<int> Picked;
+        int selected, hoverIx = -1;
+
+        public NavBar()
+        {
+            SetStyle(ControlStyles.Selectable | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.Window;
+            TabStop = true;
+        }
+
+        public int Selected { get { return selected; } set { selected = value; Invalidate(); } }
+
+        Rectangle ItemRect(int i)
+        {
+            int h = Theme.S(36), pad = Theme.S(8);
+            return new Rectangle(pad, Theme.S(12) + i * (h + Theme.S(4)), Width - pad * 2, h);
+        }
+
+        int IndexAt(Point p)
+        {
+            for (int i = 0; i < Items.Count; i++) if (ItemRect(i).Contains(p)) return i;
+            return -1;
+        }
+
+        void Pick(int i)
+        {
+            if (i < 0 || i >= Items.Count || !Items[i].Enabled) return;
+            var h = Picked;
+            if (h != null) h(i);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int i = IndexAt(e.Location);
+            if (i != hoverIx) { hoverIx = i; Invalidate(); }
+            Cursor = i >= 0 && Items[i].Enabled ? Cursors.Hand : Cursors.Default;
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e) { hoverIx = -1; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { Focus(); base.OnMouseDown(e); if (e.Button == MouseButtons.Left) Pick(IndexAt(e.Location)); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+
+        protected override bool IsInputKey(Keys k)
+        {
+            return k == Keys.Up || k == Keys.Down || base.IsInputKey(k);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Down || e.KeyCode == Keys.Up)
+            {
+                int step = e.KeyCode == Keys.Down ? 1 : -1;
+                for (int i = selected + step; i >= 0 && i < Items.Count; i += step)
+                    if (Items[i].Enabled) { Pick(i); break; }
+                e.Handled = true;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(BackColor);
+            using (var p = new Pen(Theme.Border)) g.DrawLine(p, Width - 1, 0, Width - 1, Height);
+            for (int i = 0; i < Items.Count; i++)
+            {
+                var it = Items[i];
+                var r = ItemRect(i);
+                bool sel = i == selected;
+                if (sel || (i == hoverIx && it.Enabled))
+                    Theme.FillRound(g, r, Theme.S(5), Color.FromArgb(sel ? 14 : 8, 0, 0, 0), Color.Empty, 0);
+                if (sel)
+                    Theme.FillRound(g, new Rectangle(r.Left, r.Top + (r.Height - Theme.S(16)) / 2, Theme.S(3), Theme.S(16)), Theme.S(1), Theme.Accent, Color.Empty, 0);
+                Theme.Glyph(g, it.Glyph, 11.5f, new Rectangle(r.Left + Theme.S(10), r.Top, Theme.S(20), r.Height),
+                    !it.Enabled ? Theme.Disabled : sel ? Theme.Accent : Theme.Sub);
+                Theme.Draw(g, it.Text, sel ? Theme.Strong : Theme.Body, new Rectangle(r.Left + Theme.S(40), r.Top, r.Width - Theme.S(44), r.Height),
+                    it.Enabled ? Theme.Text : Theme.Disabled, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+                if (sel && Focused && ShowFocusCues) Theme.FillRound(g, r, Theme.S(5), Color.Transparent, Theme.Text, 2f);
+            }
+        }
+    }
+
+    /// <summary>Field-style button that opens a short list of choices.</summary>
+    class ChoiceButton : Button
+    {
+        readonly List<KeyValuePair<int, string>> choices = new List<KeyValuePair<int, string>>();
+        readonly ContextMenuStrip menu = new ContextMenuStrip();
+        int value;
+        bool hover;
+        public event EventHandler ValueChanged;
+
+        public ChoiceButton(int width)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Size = new Size(width, Theme.S(32));
+            Cursor = Cursors.Hand;
+            menu.Font = Theme.Body;
+            menu.Renderer = new ToolStripProfessionalRenderer(new MenuColors()) { RoundedEdges = false };
+        }
+
+        public void Add(int v, string text)
+        {
+            choices.Add(new KeyValuePair<int, string>(v, text));
+            var item = new ToolStripMenuItem(text) { Tag = v, ForeColor = Theme.Text };
+            item.Click += delegate { Choose(v); };
+            menu.Items.Add(item);
+        }
+
+        public int Value
+        {
+            get { return value; }
+            set
+            {
+                this.value = value;
+                Text = "";
+                foreach (var c in choices) if (c.Key == value) Text = c.Value;
+                foreach (ToolStripMenuItem m in menu.Items) m.Checked = (int)m.Tag == value;
+                Invalidate();
+            }
+        }
+
+        public void Choose(int v)
+        {
+            if (v == value) return;
+            Value = v;
+            var h = ValueChanged;
+            if (h != null) h(this, EventArgs.Empty);
+        }
+
+        protected override void OnClick(EventArgs e)
+        {
+            base.OnClick(e);
+            menu.Show(this, new Point(0, Height + Theme.S(2)));
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) menu.Dispose();
+            base.Dispose(disposing);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(Parent != null ? Parent.BackColor : Theme.Card);
+            Theme.FillRound(g, ClientRectangle, Theme.S(5), hover ? Color.FromArgb(0xFA, 0xFA, 0xFA) : Color.White, Theme.FieldBorder, 1f);
+            Theme.Draw(g, Text, Theme.Body, new Rectangle(Theme.S(10), 0, Width - Theme.S(36), Height), Theme.Text,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+            Theme.Glyph(g, Theme.GChevron, 7.5f, new Rectangle(Width - Theme.S(28), 0, Theme.S(20), Height), Theme.Sub);
+            if (Focused && ShowFocusCues) Theme.FillRound(g, ClientRectangle, Theme.S(5), Color.Transparent, Theme.Text, 2f);
+        }
+
+        class MenuColors : ProfessionalColorTable
+        {
+            public MenuColors() { UseSystemColors = false; }
+            public override Color ToolStripDropDownBackground { get { return Theme.Card; } }
+            public override Color ImageMarginGradientBegin { get { return Theme.Card; } }
+            public override Color ImageMarginGradientMiddle { get { return Theme.Card; } }
+            public override Color ImageMarginGradientEnd { get { return Theme.Card; } }
+            public override Color MenuBorder { get { return Theme.KeyBorder; } }
+            public override Color MenuItemBorder { get { return Theme.RowDown; } }
+            public override Color MenuItemSelected { get { return Theme.RowDown; } }
+            public override Color CheckBackground { get { return Theme.Card; } }
+            public override Color CheckSelectedBackground { get { return Theme.RowDown; } }
+            public override Color ButtonSelectedBorder { get { return Color.Transparent; } }
         }
     }
 }

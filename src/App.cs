@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
@@ -49,7 +50,8 @@ namespace InputLock
         readonly Control ui;
         readonly NotifyIcon tray;
         readonly HotkeyWindow hotkeys;
-        readonly System.Windows.Forms.Timer safetyTimer;
+        readonly System.Windows.Forms.Timer lockTimer;
+        readonly Stopwatch lockClock = new Stopwatch();
         MainForm main;
         public readonly Icon AppIcon;
         readonly Icon iconOpen, iconLocked;
@@ -58,9 +60,10 @@ namespace InputLock
         public bool Exiting { get; private set; }
         bool sessionSkipTest;
         bool stillRunningShown;
-        bool dialogOpen;
+        bool hotkeysPaused;
+        bool fullLockPending, hideAfterCheck, relockKeyboard; // state of an open check before a full lock
         int touchpadMode = Touchpad.ModeNone;
-        DateTime safetyEnd;
+        int autoUnlock; // seconds after which the current lock ends by itself, 0 = never
         bool cleanedUp;
 
         public App(Options o, EventWaitHandle showSignal)
@@ -91,18 +94,22 @@ namespace InputLock
                 Settings.Save();
             }
 
-            safetyTimer = new System.Windows.Forms.Timer { Interval = 250 };
-            safetyTimer.Tick += delegate { SafetyTick(); };
+            lockTimer = new System.Windows.Forms.Timer { Interval = 250 };
+            lockTimer.Tick += delegate { LockTick(); };
 
             tray = new NotifyIcon { Icon = iconOpen, Text = "InputLock - unlocked", Visible = !opt.Test };
             tray.ContextMenuStrip = BuildMenu();
             tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowMain(); };
 
-            if (!opt.Test)
+            if (!opt.Test || opt.SelfTest != null)
             {
                 hotkeys = new HotkeyWindow(OnHotkey);
                 RegisterHotkeys(true);
+            }
+            if (!opt.Test)
+            {
                 StartMenu.RepairIfMoved(Application.ExecutablePath);
+                Autostart.RepairIfMoved(Application.ExecutablePath);
             }
 
             if (showSignal != null)
@@ -121,7 +128,7 @@ namespace InputLock
                 Post(ShowMain);
 
             if (!opt.Test && !Settings.HasPassword)
-                Post(() => { ShowMain(); OpenSettings(true); });
+                Post(() => { ShowMain(); main.Go(new SetupPage(this, false)); });
         }
 
         void Post(Action a)
@@ -157,15 +164,15 @@ namespace InputLock
             var ms = new ToolStripMenuItem("Lock mouse && touchpad", null, delegate { RequestLock(Scope.Mouse); });
             var both = new ToolStripMenuItem("Lock keyboard + mouse", null, delegate { RequestLock(Scope.Both); });
             var unlock = new ToolStripMenuItem("Unlock", null, delegate { Unlock("tray"); });
-            var settings = new ToolStripMenuItem("Settings\u2026", null, delegate { OpenSettings(false); });
+            var settings = new ToolStripMenuItem("Settings\u2026", null, delegate { OpenSettings(); });
             var exit = new ToolStripMenuItem("Exit", null, delegate { ExitApp(); });
             m.Items.AddRange(new ToolStripItem[] { open, new ToolStripSeparator(), kb, ms, both, unlock, new ToolStripSeparator(), settings, exit });
             m.Opening += delegate
             {
-                kb.Enabled = ms.Enabled = Current == Scope.None && !dialogOpen;
-                both.Enabled = (Current == Scope.None || Current == Scope.Keyboard) && !dialogOpen;
+                kb.Enabled = ms.Enabled = Current == Scope.None && !Busy;
+                both.Enabled = (Current == Scope.None || Current == Scope.Keyboard) && !Busy;
                 unlock.Enabled = Current != Scope.None;
-                settings.Enabled = Current == Scope.None && !dialogOpen;
+                settings.Enabled = Current == Scope.None && !Busy;
                 kb.ShortcutKeyDisplayString = Settings.LockKeyboard.IsEmpty ? "" : Settings.LockKeyboard.ToString();
                 ms.ShortcutKeyDisplayString = Settings.LockMouse.IsEmpty ? "" : Settings.LockMouse.ToString();
                 both.ShortcutKeyDisplayString = Settings.LockBoth.IsEmpty ? "" : Settings.LockBoth.ToString();
@@ -186,11 +193,23 @@ namespace InputLock
             Balloon("InputLock is still running", "Click the lock icon in the taskbar tray to open it, or use your lock shortcuts.");
         }
 
+        /// <summary>The one window. Created when it is first needed.</summary>
+        public MainForm Main
+        {
+            get
+            {
+                if (main == null || main.IsDisposed) main = new MainForm(this);
+                return main;
+            }
+        }
+
+        /// <summary>Setup or the check before a full lock is open, so new lock requests are ignored.</summary>
+        bool Busy { get { return main != null && !main.IsDisposed && main.Busy; } }
+
         public void ShowMain()
         {
-            if (opt.Test) return;
-            if (main == null || main.IsDisposed) main = new MainForm(this);
-            main.RefreshState();
+            if (opt.Test && opt.SelfTest == null) return;
+            Main.RefreshState();
             if (!main.Visible) main.Show();
             if (main.WindowState == FormWindowState.Minimized) main.WindowState = FormWindowState.Normal;
             main.Activate();
@@ -206,7 +225,6 @@ namespace InputLock
 
         void OnHotkey(int id)
         {
-            if (dialogOpen) return;
             if (id == HkBoth) RequestLock(Scope.Both);
             else if (id == HkKeyboard) RequestLock(Scope.Keyboard);
             else if (id == HkMouse) RequestLock(Scope.Mouse);
@@ -232,6 +250,15 @@ namespace InputLock
                 Balloon("Some shortcuts are taken", "Already used by another app:" + failed + "\nPick others in InputLock settings.");
         }
 
+        /// <summary>Switches the lock shortcuts off while a new combination is being recorded, and back on afterwards.</summary>
+        public void PauseHotkeys(bool pause)
+        {
+            if (hotkeysPaused == pause) return;
+            hotkeysPaused = pause;
+            if (pause) UnregisterHotkeys();
+            else RegisterHotkeys(false);
+        }
+
         string Reg(int id, Hotkey h)
         {
             if (h.IsEmpty) return "";
@@ -239,7 +266,7 @@ namespace InputLock
         }
 
         /// <summary>True if the combination is free to use as a global shortcut.</summary>
-        public bool CanRegister(Hotkey h)
+        bool CanRegister(Hotkey h)
         {
             if (hotkeys == null) return true;
             if (!Native.RegisterHotKey(hotkeys.Handle, HkProbe, h.Mods | Native.MOD_NOREPEAT, h.Vk)) return false;
@@ -247,116 +274,101 @@ namespace InputLock
             return true;
         }
 
-        // ---------- settings / start menu ----------
-
-        public void OpenSettings(bool firstRun)
+        /// <summary>Returns what's wrong with a new lock shortcut, or null if it's fine.</summary>
+        public string CheckLockShortcut(Hotkey h, Hotkey replaces)
         {
-            if (dialogOpen) return;
-            if (Current != Scope.None)
-            {
-                MessageBox.Show(main != null && main.Visible ? main : null, "Unlock the keyboard first, then open Settings.",
-                    "InputLock", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-            dialogOpen = true;
-            UnregisterHotkeys(); // so the current shortcuts can be pressed into the boxes
-            try
-            {
-                using (var f = new SettingsForm(Settings, firstRun, AppIcon, CanRegister))
-                {
-                    if (main != null && main.Visible) f.StartPosition = FormStartPosition.CenterParent;
-                    if (f.ShowDialog(main != null && main.Visible ? main : null) == DialogResult.OK)
-                    {
-                        if (!Settings.Save())
-                            MessageBox.Show("Couldn't save settings to\n" + Settings.FilePath, "InputLock", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    }
-                }
-            }
-            finally
-            {
-                dialogOpen = false;
-                RegisterHotkeys(true);
-                RefreshMain();
-            }
+            if (h.IsEmpty) return null;
+            if (!h.HasStrongModifier) return "Use Ctrl, Alt or Win plus another key, so it isn't pressed by accident.";
+            if (h.SameAs(Settings.Unlock)) return "That can't be used, because it is your unlock combo.";
+            foreach (var other in new[] { Settings.LockKeyboard, Settings.LockMouse, Settings.LockBoth })
+                if (!other.SameAs(replaces) && other.SameAs(h)) return h + " is already used by another lock.";
+            if (!CanRegister(h)) return h + " is already used by Windows or another app.";
+            return null;
         }
 
-        public void ToggleStartMenu()
+        /// <summary>Returns what's wrong with a new unlock combo, or null if it's fine.</summary>
+        public string CheckUnlockCombo(Hotkey h)
         {
-            try
-            {
-                if (StartMenu.Exists)
-                {
-                    StartMenu.Remove();
-                    Balloon("Removed from Start menu", "InputLock no longer appears in the Start menu.");
-                }
-                else
-                {
-                    StartMenu.Create(Application.ExecutablePath);
-                    Balloon("Added to Start menu", "Search for \u201CInputLock\u201D in Start. If you move the .exe, open it once and the shortcut follows.");
-                }
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show("Couldn't update the Start menu shortcut.\n\n" + ex.Message, "InputLock", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-            RefreshMain();
+            if (h.IsEmpty || !h.HasStrongModifier) return "The combo needs Ctrl, Alt or Win plus another key.";
+            foreach (var other in new[] { Settings.LockKeyboard, Settings.LockMouse, Settings.LockBoth })
+                if (other.SameAs(h)) return h + " is already one of your lock shortcuts.";
+            return null;
+        }
+
+        // ---------- settings ----------
+
+        void OpenSettings()
+        {
+            if (Current != Scope.None || Busy) return;
+            ShowMain();
+            main.Open(NavPage.Shortcuts, false);
+        }
+
+        public bool SaveSettings()
+        {
+            if (Settings.Save()) return true;
+            MessageBox.Show(main, "Couldn't save settings to\n" + Settings.FilePath, "InputLock", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return false;
         }
 
         // ---------- locking ----------
 
         public void RequestLock(Scope s)
         {
-            if (dialogOpen || Exiting) return;
+            if (Exiting || Busy) return;
             if (Current == s) return;
             if (Current != Scope.None && !(Current == Scope.Keyboard && s == Scope.Both)) return;
 
-            if (s == Scope.Both)
-            {
-                bool needsKeyboard = !Settings.HasPassword || (Settings.TestBeforeBoth && !sessionSkipTest);
-                bool resumeKeyboardLock = false;
-                if (needsKeyboard && Current == Scope.Keyboard)
-                {
-                    // The password setup / safety check needs the keyboard, so free it while the dialog is open.
-                    Unlock("check");
-                    resumeKeyboardLock = true;
-                }
-                if (!ConfirmFullLock())
-                {
-                    if (resumeKeyboardLock && Current == Scope.None && !Exiting) DoLock(Scope.Keyboard);
-                    return;
-                }
-            }
-            DoLock(s);
+            if (s == Scope.Both && (!Settings.HasPassword || NeedsCheck)) StartFullLockCheck();
+            else DoLock(s);
         }
 
-        /// <summary>Makes sure a password exists and, if enabled, that the user proves they can unlock.</summary>
-        bool ConfirmFullLock()
+        bool NeedsCheck { get { return Settings.TestBeforeBoth && !sessionSkipTest; } }
+
+        /// <summary>Before a full lock: makes sure a password exists, and that the user proves they can unlock.</summary>
+        void StartFullLockCheck()
         {
-            if (!Settings.HasPassword)
-            {
-                ShowMain();
-                MessageBox.Show(main, "Set a password first, so you have a way to unlock.", "InputLock", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                OpenSettings(true);
-                if (!Settings.HasPassword) return false;
-            }
-            if (!Settings.TestBeforeBoth || sessionSkipTest) return true;
+            hideAfterCheck = main == null || main.IsDisposed || !main.Visible;
+            relockKeyboard = Current == Scope.Keyboard;
+            if (relockKeyboard) Unlock("check"); // the check needs the keyboard
+            fullLockPending = true;
+            ShowMain();
+            main.TopMost = true;
+            if (Settings.HasPassword) main.Go(new LockCheckPage(this));
+            else main.Go(new SetupPage(this, true));
+        }
 
-            bool openSettings = false;
-            dialogOpen = true;
-            try
-            {
-                using (var f = new LockTestForm(Settings, AppIcon))
-                {
-                    bool ok = f.ShowDialog() == DialogResult.OK;
-                    openSettings = f.OpenSettingsRequested;
-                    if (ok && f.SkipForSession) sessionSkipTest = true;
-                    if (ok) return true;
-                }
-            }
-            finally { dialogOpen = false; }
+        /// <summary>A password now exists; go on with the check, or lock if the check is switched off.</summary>
+        public void ContinueFullLock()
+        {
+            if (NeedsCheck) main.Go(new LockCheckPage(this));
+            else ConfirmFullLock(false);
+        }
 
-            if (openSettings) { ShowMain(); OpenSettings(false); }
-            return false;
+        public void ConfirmFullLock(bool skipFromNowOn)
+        {
+            if (!fullLockPending) return;
+            if (skipFromNowOn) sessionSkipTest = true;
+            AbandonFullLock();
+            main.GoHome();
+            DoLock(Scope.Both);
+        }
+
+        /// <summary>Puts everything back as it was before the check: window hidden, keyboard locked.</summary>
+        public void CancelFullLock()
+        {
+            if (!fullLockPending) return;
+            bool hide = hideAfterCheck, relock = relockKeyboard;
+            AbandonFullLock();
+            main.GoHome();
+            if (hide) main.Hide();
+            if (relock && Current == Scope.None && !Exiting) DoLock(Scope.Keyboard);
+        }
+
+        public void AbandonFullLock()
+        {
+            fullLockPending = hideAfterCheck = relockKeyboard = false;
+            main.TopMost = false;
         }
 
         void DoLock(Scope s)
@@ -386,31 +398,52 @@ namespace InputLock
             }
 
             Current = s;
+            if (ms && main != null && main.Visible) main.Hide();
             if (Settings.ShowBadge)
                 overlay.ShowBadge(s == Scope.Both ? "Keyboard and mouse locked" : s == Scope.Keyboard ? "Keyboard locked" : "Mouse and touchpad locked");
             tray.Icon = iconLocked;
             tray.Text = s == Scope.Both ? "InputLock - keyboard & mouse locked" : s == Scope.Keyboard ? "InputLock - keyboard locked" : "InputLock - mouse locked";
-            if (ms && main != null && main.Visible) main.Hide();
-            RefreshMain();
+            autoUnlock = Settings.AutoUnlockSeconds;
+            lockClock.Restart();
+            if (autoUnlock > 0 || opt.SafetySeconds > 0) { lockTimer.Start(); LockTick(); }
+            if (main != null && !main.IsDisposed) main.GoHome(); // where the Unlock button is
             Log("LOCKED " + s);
 
-            if (s == Scope.Mouse) Balloon("Mouse & touchpad locked", "Press your secret unlock combo to unlock.");
-            if (s == Scope.Keyboard) Balloon("Keyboard locked", "Click the tray icon and press Unlock when you're done.");
-
-            if (opt.SafetySeconds > 0)
-            {
-                safetyEnd = DateTime.Now.AddSeconds(opt.SafetySeconds);
-                safetyTimer.Start();
-                SafetyTick();
-            }
+            string auto = autoUnlock > 0 ? " It unlocks by itself after " + Duration(autoUnlock) + "." : "";
+            if (s == Scope.Mouse) Balloon("Mouse & touchpad locked", "Press your secret unlock combo to unlock." + auto);
+            if (s == Scope.Keyboard) Balloon("Keyboard locked", "Click the tray icon and press Unlock when you're done." + auto);
         }
 
-        void SafetyTick()
+        public static string Duration(int seconds)
         {
-            if (Current == Scope.None) { safetyTimer.Stop(); return; }
-            int left = (int)Math.Ceiling((safetyEnd - DateTime.Now).TotalSeconds);
-            if (left <= 0) { Unlock("safety"); return; }
-            overlay.SetCountdown("test build \u00B7 auto-unlock in " + left + " s");
+            if (seconds % 60 != 0) return seconds + " seconds";
+            return seconds == 60 ? "1 minute" : seconds / 60 + " minutes";
+        }
+
+        /// <summary>Time until the lock ends by itself, or 0 if it doesn't.</summary>
+        public int SecondsLeft
+        {
+            get { return Current == Scope.None || autoUnlock == 0 ? 0 : Math.Max(1, (int)Math.Ceiling(autoUnlock - lockClock.Elapsed.TotalSeconds)); }
+        }
+
+        void LockTick()
+        {
+            if (Current == Scope.None) { lockTimer.Stop(); return; }
+            double passed = lockClock.Elapsed.TotalSeconds;
+            if (autoUnlock > 0 && passed >= autoUnlock)
+            {
+                string after = Duration(autoUnlock);
+                Unlock("timer");
+                Balloon("Unlocked", "The lock ended by itself after " + after + ".");
+                return;
+            }
+            if (opt.SafetySeconds > 0)
+            {
+                if (passed >= opt.SafetySeconds) { Unlock("safety"); return; }
+                overlay.SetCountdown("test build \u00B7 auto-unlock in " + (int)Math.Ceiling(opt.SafetySeconds - passed) + " s");
+            }
+            var page = main == null || main.IsDisposed ? null : main.Current as LockPage;
+            if (page != null) page.Tick();
         }
 
         void RestoreTouchpad()
@@ -429,7 +462,7 @@ namespace InputLock
             engine.Apply(HookEngine.KbOff, false);
             RestoreTouchpad();
             Current = Scope.None;
-            safetyTimer.Stop();
+            lockTimer.Stop();
             overlay.HideBadge();
             tray.Icon = iconOpen;
             tray.Text = "InputLock - unlocked";
@@ -477,31 +510,38 @@ namespace InputLock
         }
 
 #if TESTBUILD
-        /// <summary>Renders every window to PNG files (used to check the layout without touching input).</summary>
+        public Overlay Badge { get { return overlay; } }
+        public ContextMenuStrip TrayMenu { get { return tray.ContextMenuStrip; } }
+        public IntPtr HotkeyHandle { get { return hotkeys.Handle; } }
+
+        /// <summary>Renders every page to PNG files (used to check the layout without touching input).</summary>
         public void Screenshots(string dir)
         {
             Directory.CreateDirectory(dir);
             StartMenu.IgnoreExisting = true;
             if (!Settings.HasPassword) Settings.SetPassword("test1234");
-            Snap(new MainForm(this), Path.Combine(dir, "main.png"));
-            Snap(new SettingsForm(Settings, true, AppIcon, null), Path.Combine(dir, "settings_first_run.png"));
-            Snap(new SettingsForm(Settings, false, AppIcon, null), Path.Combine(dir, "settings.png"));
-            Snap(new LockTestForm(Settings, AppIcon), Path.Combine(dir, "lock_test.png"));
+            var f = Main;
+            Snap(f, Path.Combine(dir, "main.png"));
+            f.Open(NavPage.Shortcuts, false); Snap(f, Path.Combine(dir, "shortcuts.png"));
+            f.Open(NavPage.Security, false); Snap(f, Path.Combine(dir, "security.png"));
+            f.Open(NavPage.Options, false); Snap(f, Path.Combine(dir, "options.png"));
+            f.Go(new PasswordPage(this)); Snap(f, Path.Combine(dir, "change_password.png"));
+            f.Go(new ComboPage(this)); Snap(f, Path.Combine(dir, "unlock_combo.png"));
+            f.Go(new ResetPage(this)); Snap(f, Path.Combine(dir, "reset.png"));
+            f.Go(new SetupPage(this, false)); Snap(f, Path.Combine(dir, "setup.png"));
+            f.Go(new LockCheckPage(this)); Snap(f, Path.Combine(dir, "lock_test.png"));
+            f.GoHome();
             Current = Scope.Keyboard;
-            Snap(new MainForm(this), Path.Combine(dir, "main_keyboard_locked.png"));
+            Snap(f, Path.Combine(dir, "main_keyboard_locked.png"));
             Current = Scope.None;
-            var states = new[] {
-                Tuple.Create("badge_both.png", "Keyboard and mouse locked"),
-                Tuple.Create("badge_keyboard.png", "Keyboard locked"),
-                Tuple.Create("badge_mouse.png", "Mouse and touchpad locked") };
+            f.Dispose();
             // The badge is shown over the top of a browser window, which is where it usually sits.
-            foreach (var st in states)
-                using (var badge = Overlay.Render(st.Item2, ""))
+            foreach (var st in new[] { Tuple.Create("badge.png", 0.0), Tuple.Create("badge_shrinking.png", 0.5), Tuple.Create("badge_small.png", 1.0) })
                 using (var canvas = new Bitmap(Ui.S(640), Ui.S(84)))
                 using (var g = Graphics.FromImage(canvas))
                 {
                     DrawBrowserTop(g, canvas.Width, canvas.Height);
-                    Overlay.DrawAsShown(g, badge, (canvas.Width - badge.Width) / 2, Ui.S(2));
+                    Overlay.DrawAsShown(g, canvas, "Keyboard and mouse locked", st.Item2);
                     canvas.Save(Path.Combine(dir, st.Item1));
                 }
         }
@@ -535,13 +575,19 @@ namespace InputLock
         static void Snap(Form f, string path)
         {
             f.StartPosition = FormStartPosition.Manual;
-            f.Location = Screen.PrimaryScreen.WorkingArea.Location; // off-screen, Windows may rescale the window
-            f.ShowInTaskbar = false;
+            var area = Screen.PrimaryScreen.WorkingArea; // off-screen, Windows may rescale the window
+            f.Location = area.Location;
+            if (f.Bounds.Contains(Cursor.Position)) f.Left = area.Right - f.Width; // keep hover effects out of the picture
             f.Show();
+            var mf = f as MainForm;
+            if (mf != null) mf.RefreshState();
             f.Activate();
+            SendMessage(f.Handle, 0x0127 /* WM_CHANGEUISTATE */, (IntPtr)0x00010001 /* hide focus rectangles */, IntPtr.Zero);
             var wait = System.Diagnostics.Stopwatch.StartNew(); // let the opening animation finish
             while (wait.ElapsedMilliseconds < 500) { Application.DoEvents(); Thread.Sleep(15); }
 
+            SendMessage(f.Handle, 0x0086 /* WM_NCACTIVATE */, (IntPtr)1, IntPtr.Zero); // title bar as in the front window
+            Application.DoEvents();
             RECT win, frame; // the window rectangle has invisible resize borders; the frame is what you see
             if (!GetWindowRect(f.Handle, out win) || DwmGetWindowAttribute(f.Handle, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, out frame, 16) != 0)
                 throw new InvalidOperationException("Couldn't measure the window for " + path);
@@ -569,10 +615,10 @@ namespace InputLock
                 shot.Save(path);
             }
             f.Hide();
-            f.Dispose();
         }
 
         [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+        [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
         [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, int flags);
         [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out RECT value, int size);

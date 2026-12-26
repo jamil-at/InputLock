@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Reflection;
+using Microsoft.Win32;
 
 namespace InputLock
 {
@@ -36,12 +37,6 @@ namespace InputLock
             p[0] = 1;
             try { return Native.SystemParametersInfo(SPI_SETTOUCHPADPARAMETERS, Size, p, winIni); }
             catch { return false; }
-        }
-
-        public static bool IsPresent()
-        {
-            var p = new int[11];
-            return Get(p) && (p[FlagsIndex] & PresentBit) != 0;
         }
 
         /// <summary>null if unknown / no touchpad.</summary>
@@ -94,6 +89,65 @@ namespace InputLock
             }
             p[FlagsIndex] |= EnabledBit;
             return Set(p, mode == ModePersisted ? 0x3u : 0u);
+        }
+    }
+
+    /// <summary>Starts InputLock hidden in the tray when the user signs in (current user only, no admin rights).</summary>
+    static class Autostart
+    {
+        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string ApprovedKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+        public static string EntryName = "InputLock";
+
+        static string Command
+        {
+            get { using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k == null ? null : k.GetValue(EntryName) as string; }
+        }
+
+        /// <summary>The user switched the entry off in Windows Settings or Task Manager. That choice is left alone.</summary>
+        public static bool BlockedByWindows
+        {
+            get
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(ApprovedKey))
+                {
+                    var v = k == null ? null : k.GetValue(EntryName) as byte[];
+                    return v != null && v.Length > 0 && (v[0] & 1) != 0;
+                }
+            }
+        }
+
+        public static bool Enabled
+        {
+            get
+            {
+                if (StartMenu.IgnoreExisting) return false;
+                try { return Command != null && !BlockedByWindows; } catch { return false; }
+            }
+        }
+
+        public static void Create(string exePath)
+        {
+            using (var k = Registry.CurrentUser.CreateSubKey(RunKey)) k.SetValue(EntryName, "\"" + exePath + "\" --tray");
+        }
+
+        public static void Remove()
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(RunKey, true)) if (k != null) k.DeleteValue(EntryName, false);
+        }
+
+        /// <summary>If the exe was moved and the entry now points nowhere, point it here.</summary>
+        public static void RepairIfMoved(string exePath)
+        {
+            try
+            {
+                string c = Command;
+                if (c == null) return;
+                var parts = c.Split('"');
+                string target = parts.Length > 1 ? parts[1] : c;
+                if (!File.Exists(target)) Create(exePath);
+            }
+            catch { }
         }
     }
 

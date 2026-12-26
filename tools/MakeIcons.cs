@@ -16,7 +16,6 @@ static class MakeIcons
         Write(Path.Combine(dir, "app.ico"), false, blue, new[] { 16, 20, 24, 32, 40, 48, 64, 256 });
         Write(Path.Combine(dir, "tray_open.ico"), true, blue, new[] { 16, 20, 24, 32, 40, 48, 64 });
         Write(Path.Combine(dir, "tray_locked.ico"), false, red, new[] { 16, 20, 24, 32, 40, 48, 64 });
-        using (var b = Draw(256, false, blue)) b.Save(Path.Combine(dir, "app_preview.png"));
     }
 
     static GraphicsPath Round(RectangleF r, float rad)
@@ -45,8 +44,7 @@ static class MakeIcons
             float sx = (s - sw) / 2f;
             float bodyTop = s * 0.44f;
             float lift = open ? s * 0.12f : 0f;
-            float arcTop = s * 0.06f + pw / 2f - (open ? 0 : 0) + (open ? 0 : s * 0.04f);
-            if (open) arcTop = s * 0.02f + pw / 2f;
+            float arcTop = s * (open ? 0.02f : 0.10f) + pw / 2f;
             float arcMid = arcTop + sw / 2f;
 
             using (var pen = new Pen(Color.FromArgb(120, 126, 138), pw))

@@ -106,15 +106,39 @@ static class LockTest
         Check("process exited", p.WaitForExit(4000));
         if (tpBefore == true) Check("touchpad switched back on", TouchpadEnabled() == true);
 
+        // ---- 4. Automatic unlock (3 s, set by hand; the app offers whole minutes) ----
+        Console.WriteLine("\n[4] Automatic unlock");
+        File.AppendAllText(cfg, "AutoUnlockSeconds=3" + Environment.NewLine);
+        log = NewLog("timer");
+        var clock = Stopwatch.StartNew();
+        p = Launch("both", 20, true, log);
+        Check("locked", WaitLog(log, "LOCKED Both", 5000));
+        clock.Restart();
+        Check("unlocks by itself after 3 s", WaitLog(log, "UNLOCKED reason=timer", 7000) && clock.ElapsedMilliseconds > 2500);
+        Check("process exited", p.WaitForExit(4000));
+        Clear(); Key(0x87); MouseMove(); Sleep(150);
+        Check("keyboard and mouse flow again", Has("D87") && Has("M200"));
+        File.AppendAllText(cfg, "AutoUnlockSeconds=0" + Environment.NewLine);
+
         if (Environment.GetCommandLineArgs().Length > 3 && Environment.GetCommandLineArgs()[3] == "--release") return;
 
-        // ---- 4. Safety auto-unlock ----
-        Console.WriteLine("\n[4] Safety auto-unlock (test build)");
+        // ---- 5. Safety auto-unlock ----
+        Console.WriteLine("\n[5] Safety auto-unlock (test build)");
         log = NewLog("safety");
         p = Launch("both", 3, true, log);
         Check("locked", WaitLog(log, "LOCKED Both", 5000));
         Check("auto-unlocks after 3 s", WaitLog(log, "UNLOCKED reason=safety", 7000));
         p.WaitForExit(4000);
+
+        // ---- 6. The window: setup, password, combo, shortcuts, full-lock check, badge ----
+        Console.WriteLine("\n[6] Window (test build)");
+        string uiCfg = Path.Combine(work, "window.ini"), result = NewLog("window");
+        if (File.Exists(uiCfg)) File.Delete(uiCfg);
+        p = Process.Start(exe, "--test --no-touchpad --config \"" + uiCfg + "\" --selftest \"" + result + "\"");
+        started.Add(p);
+        Check("finished", p.WaitForExit(60000) && File.Exists(result));
+        if (File.Exists(result))
+            foreach (var line in File.ReadAllLines(result)) Check(line.Substring(6), line.StartsWith("PASS"));
     }
 
     // ---------- helpers ----------

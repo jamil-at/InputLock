@@ -8,15 +8,15 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Lock your keyboard, mouse and touchpad")]
 [assembly: AssemblyProduct("InputLock")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Jamil Ahmed. MIT License.")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyFileVersion("2.0.0.0")]
 
 namespace InputLock
 {
     class Options
     {
         public bool Test, Tray, ExitOnUnlock, NoTouchpad;
-        public string Config, Log, SetPassword, Screenshots;
+        public string Config, Log, SetPassword, Screenshots, SelfTest;
         public Scope Lock = Scope.None;
         public int SafetySeconds = App.DefaultSafetySeconds;
 
@@ -37,6 +37,7 @@ namespace InputLock
                     case "--log": o.Log = next; i++; break;
                     case "--set-password": o.SetPassword = next; i++; break;
                     case "--screenshots": o.Screenshots = next; i++; break;
+                    case "--selftest": o.SelfTest = next; i++; break;
                     case "--safety":
                         int n;
                         if (next != null && int.TryParse(next, NumberStyles.Integer, CultureInfo.InvariantCulture, out n)) o.SafetySeconds = n;
@@ -50,7 +51,7 @@ namespace InputLock
                 }
             }
             // Automation switches are only honoured together with --test.
-            if (!o.Test) { o.Lock = Scope.None; o.ExitOnUnlock = false; o.SetPassword = null; o.Screenshots = null; o.Log = null; o.Config = null; }
+            if (!o.Test) { o.Lock = Scope.None; o.ExitOnUnlock = false; o.SetPassword = null; o.Screenshots = null; o.SelfTest = null; o.Log = null; o.Config = null; }
             if (!App.IsTestBuild) o.SafetySeconds = 0;
             return o;
         }
@@ -108,6 +109,12 @@ namespace InputLock
                 app.Screenshots(opt.Screenshots);
                 app.ExitApp();
                 return 0;
+            }
+            if (opt.SelfTest != null)
+            {
+                int failed = new SelfTest(app).Run(opt.SelfTest);
+                app.ExitApp();
+                return failed;
             }
 #endif
             Application.Run(app);

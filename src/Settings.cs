@@ -101,6 +101,8 @@ namespace InputLock
         public bool ShowBadge = true;
         public bool DisableTouchpad = true;
         public bool TestBeforeBoth = true;
+        /// <summary>0 = never; otherwise every lock ends by itself after this many seconds.</summary>
+        public int AutoUnlockSeconds = 0;
         /// <summary>0 = nothing to restore; otherwise the Touchpad restore mode left by a crash.</summary>
         public int TouchpadRestore = 0;
 
@@ -138,6 +140,7 @@ namespace InputLock
                 s.ShowBadge = Get(d, "ShowBadge") != "0";
                 s.DisableTouchpad = Get(d, "DisableTouchpad") != "0";
                 s.TestBeforeBoth = Get(d, "TestBeforeBoth") != "0";
+                if ((v = Get(d, "AutoUnlockSeconds")) != null && int.TryParse(v, out n) && n > 0 && n <= 3600) s.AutoUnlockSeconds = n;
                 if ((v = Get(d, "TouchpadRestore")) != null && int.TryParse(v, out n)) s.TouchpadRestore = n;
             }
             catch { }
@@ -167,6 +170,7 @@ namespace InputLock
                 sb.AppendLine("ShowBadge=" + (ShowBadge ? "1" : "0"));
                 sb.AppendLine("DisableTouchpad=" + (DisableTouchpad ? "1" : "0"));
                 sb.AppendLine("TestBeforeBoth=" + (TestBeforeBoth ? "1" : "0"));
+                sb.AppendLine("AutoUnlockSeconds=" + AutoUnlockSeconds.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("TouchpadRestore=" + TouchpadRestore.ToString(CultureInfo.InvariantCulture));
                 string tmp = FilePath + ".tmp";
                 File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
@@ -175,6 +179,22 @@ namespace InputLock
                 return true;
             }
             catch { return false; }
+        }
+
+        /// <summary>Back to a fresh install, without a password.</summary>
+        public void Reset()
+        {
+            var d = new Settings();
+            LockBoth = d.LockBoth;
+            LockKeyboard = d.LockKeyboard;
+            LockMouse = d.LockMouse;
+            Unlock = d.Unlock;
+            PwSalt = PwHash = "";
+            PwIter = Iterations;
+            ShowBadge = d.ShowBadge;
+            DisableTouchpad = d.DisableTouchpad;
+            TestBeforeBoth = d.TestBeforeBoth;
+            AutoUnlockSeconds = d.AutoUnlockSeconds;
         }
 
         public void SetPassword(string pw)
