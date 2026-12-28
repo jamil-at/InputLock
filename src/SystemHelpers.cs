@@ -154,9 +154,11 @@ namespace InputLock
     /// <summary>Creates/removes a Start menu shortcut for the portable exe (no installer needed).</summary>
     static class StartMenu
     {
+        public static string ShortcutName = "InputLock";
+
         public static string ShortcutPath
         {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "InputLock.lnk"); }
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), ShortcutName + ".lnk"); }
         }
 
         /// <summary>Used only when rendering screenshots, so they look the same on every machine.</summary>
@@ -182,7 +184,7 @@ namespace InputLock
             if (Exists) File.Delete(ShortcutPath);
         }
 
-        static string Target()
+        public static string Target()
         {
             Type t = Type.GetTypeFromProgID("WScript.Shell");
             object shell = Activator.CreateInstance(t);

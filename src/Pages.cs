@@ -340,11 +340,12 @@ namespace InputLock
         }
     }
 
-    /// <summary>First start, and after a reset: choose a password and a personal unlock combo.</summary>
+    /// <summary>First start, and after a reset: choose a password, a personal unlock combo and a Start menu shortcut.</summary>
     class SetupPage : SecuritySubPage
     {
         readonly FieldBox pw = new FieldBox(true), repeat = new FieldBox(true);
         readonly HotkeyChip chip;
+        readonly ToggleSwitch startMenu; // null if the shortcut is already there
         readonly bool forFullLock;
 
         public SetupPage(App a, bool forFullLock) : base(a)
@@ -352,15 +353,20 @@ namespace InputLock
             this.forFullLock = forFullLock;
             Modal = true;
             AddTitle(forFullLock ? "Set up unlocking first" : "Welcome to InputLock");
-            AddBody("Choose how you unlock. When the keyboard and mouse are both locked, press your secret combo, or type your password and press Enter.");
+            AddBody("Choose how you unlock when everything is locked: press your secret combo, or type your password and press Enter.");
             var card = Stack.Card();
             card.Controls.Add(new SettingRow(Theme.GShield, "Password", pw, false));
             card.Controls.Add(new SettingRow(Theme.GShield, "Repeat password", repeat, true));
             chip = Chip(Hotkey.None, false, "Click, then press keys");
             chip.Width = pw.Width;
             card.Controls.Add(new SettingRow(Theme.GKey, "Unlock combo", chip, true));
+            if (!StartMenu.Exists)
+            {
+                startMenu = new ToggleSwitch(true);
+                card.Controls.Add(new SettingRow(Theme.GPin, "Show in the Start menu", startMenu, true));
+            }
             Controls.Add(card);
-            AddNote("Use Ctrl, Alt or Win plus another key for the combo, and pick something only you know.");
+            AddNote("For the combo, use Ctrl, Alt or Win plus another key.");
             Controls.Add(Status);
             AddButtons("Save and continue", Save, forFullLock ? "Cancel" : "Later");
             FirstFocus = pw.Box;
@@ -377,6 +383,16 @@ namespace InputLock
             if (!IsGoodNewPassword(pw, repeat)) return;
             string error = chip.Value.IsEmpty ? "Choose an unlock combo too: click the box, then press the keys." : app.CheckUnlockCombo(chip.Value);
             if (error != null) { Status.Bad(error); return; }
+            if (startMenu != null && startMenu.Checked)
+            {
+                try { StartMenu.Create(Application.ExecutablePath); }
+                catch (Exception ex)
+                {
+                    startMenu.Checked = false; // so saving again goes on without it
+                    Status.Bad("Couldn't add InputLock to the Start menu. Save again to go on without it. " + ex.Message);
+                    return;
+                }
+            }
             app.Settings.SetPassword(pw.Box.Text);
             app.Settings.Unlock = chip.Value;
             app.SaveSettings();

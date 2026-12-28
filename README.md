@@ -46,8 +46,8 @@ runs on Windows 11 and on Windows 10 version 1903 or later.
 ## Download and run
 
 1. Download `InputLock.exe` from the [Releases](../../releases) page.
-2. Run it. On first start, choose your password and your secret unlock combo.
-3. Optional: under **Options**, turn on **Start with Windows** or **Show in the Start menu**.
+2. Run it. On first start, choose your password, your secret unlock combo and whether to show InputLock in the Start menu.
+3. Optional: under **Options**, turn on **Start with Windows**. You can also change the Start menu choice there.
 
 To update, exit InputLock from its tray menu and replace the `.exe`. Your settings are kept.
 

@@ -8,8 +8,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Lock your keyboard, mouse and touchpad")]
 [assembly: AssemblyProduct("InputLock")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Jamil Ahmed. MIT License.")]
-[assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyVersion("2.0.1.0")]
+[assembly: AssemblyFileVersion("2.0.1.0")]
 
 namespace InputLock
 {

@@ -27,6 +27,7 @@ namespace InputLock
             try { Steps(); }
             catch (Exception ex) { Check("no exception: " + ex, false); }
             if (Autostart.EntryName != "InputLock") Autostart.Remove(); // only the test entry, if a step failed halfway
+            if (StartMenu.ShortcutName != "InputLock") StartMenu.Remove();
             app.Unlock("selftest-end");
             File.WriteAllLines(resultFile, lines.ToArray());
             return failed;
@@ -38,6 +39,8 @@ namespace InputLock
         {
             var s = app.Settings;
             StartMenu.IgnoreExisting = false;
+            StartMenu.ShortcutName = "InputLock self-test"; // so a real shortcut is never touched
+            StartMenu.Remove();
             // Not the usual shortcuts, so this also works while a normal copy of InputLock is running.
             s.LockKeyboard = Combo('K'); s.LockMouse = Combo('M'); s.LockBoth = Combo('B');
             app.PauseHotkeys(true); app.PauseHotkeys(false);
@@ -47,6 +50,8 @@ namespace InputLock
             Pump(150);
             Size size = F.ClientSize;
             F.Go(new SetupPage(app, false));
+            Pump(30);
+            Check("setup: offers the Start menu, and fits without scrolling", Find<ToggleSwitch>().Count == 1 && Find<ToggleSwitch>()[0].Checked && F.Current.Height <= F.ClientSize.Height && !HasScroll());
             Check("setup: sidebar can't be used", F.Busy && !Nav(1) && !Nav(2) && !Nav(3));
             app.RequestLock(Scope.Keyboard);
             Check("setup: lock requests are ignored", app.Current == Scope.None);
@@ -58,7 +63,9 @@ namespace InputLock
             Check("setup: a combo has to be chosen", !s.HasPassword);
             Chips()[0].TestPress(s.LockKeyboard); Click("Save and continue");
             Check("setup: a lock shortcut can't be the combo", !s.HasPassword);
+            Check("setup: no shortcut before it's finished", !StartMenu.Exists);
             Chips()[0].TestPress(Combo('J')); Click("Save and continue");
+            Check("setup: adds a Start menu shortcut to this app", StartMenu.Exists && string.Equals(StartMenu.Target(), Application.ExecutablePath, StringComparison.OrdinalIgnoreCase));
             Check("setup: saves password and combo", s.VerifyPassword("first-pass") && s.Unlock.SameAs(Combo('J')) && F.Current is LockPage);
             Check("setup: written to disk", Settings.Load(s.FilePath).VerifyPassword("first-pass"));
 
@@ -227,11 +234,15 @@ namespace InputLock
             Check("reset: Enter doesn't trigger it", F.AcceptButton == null);
             Click("Reset and start again");
             Check("reset: erases everything and starts setup", !s.HasPassword && s.ShowBadge && s.Unlock.SameAs(new Settings().Unlock) && F.Current is SetupPage && !Settings.Load(s.FilePath).HasPassword);
+            Check("setup: doesn't ask again if the shortcut is there", Find<ToggleSwitch>().Count == 0);
             Click("Later");
+            StartMenu.Remove();
             app.RequestLock(Scope.Both);
             Check("no password: a full lock starts with setup", app.Current == Scope.None && F.Current is SetupPage);
+            Find<ToggleSwitch>()[0].Checked = false;
             Fill("third-pass", "third-pass"); Chips()[0].TestPress(Combo('J')); Click("Save and continue");
             Check("no password: then goes on to the check", F.Current is LockCheckPage);
+            Check("setup: switched off, no shortcut is made", !StartMenu.Exists);
             F.Close();
             Check("closing hides the window and goes back to Lock", !F.Visible && F.Current is LockPage);
         }
